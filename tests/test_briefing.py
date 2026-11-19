@@ -85,3 +85,19 @@ def test_briefing_off_without_config_or_notifier(tmp_path):
     assert e.brief("10:00") is False
     e2 = Engine(Broker(), [Reversal()], {"briefing": {}}, data_dir=str(tmp_path / "x"))
     assert e2.brief("10:00") is False
+
+
+def test_briefing_retries_while_index_value_is_zero(tmp_path):
+    b, n = Broker(), Notifier()
+    clk = [datetime(2026, 11, 19, 9, 0, 10)]
+    e = Engine(b, [Reversal()], {"briefing": {"hours": [9, 10]}}, data_dir=str(tmp_path),
+               now=lambda: clk[0], notify=n)
+    real = b.index_price
+    b.index_price = lambda c: dict(real(c), value=0)
+    assert e.brief("09:00") is False                                   # 장 시작 직후 0 → 재시도 예약
+    calls = b.calls
+    clk[0] = datetime(2026, 11, 19, 9, 1)
+    assert e.brief("09:01") is False and b.calls == calls              # 2분 안에는 다시 조회하지 않음
+    b.index_price = real
+    clk[0] = datetime(2026, 11, 19, 9, 3)
+    assert e.brief("09:03") is True and len(n.sent) == 1

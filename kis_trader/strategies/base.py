@@ -30,9 +30,29 @@ class Strategy:
     stop_atr: float | None = None       # ATR 배수 손절(지정 시 stop_pct는 상한으로 사용)
     tp_pct: float | None = None         # 익절 지정가
     tp_frac: float = 1.0                # 익절 시 매도 비율
+    # 분할 익절: ((수익률, 비율), ...). 비율은 진입 수량 대비. 지정 시 tp_pct·tp_frac 대신 쓴다.
+    # 예: ((0.08, 0.3), (0.12, 0.3)) → +8%에 30%, +12%에 30%, 나머지 40%는 손절·기간만료까지 보유
+    tp_levels: tuple | None = None
+    # 분할 손절: ((손실률, 비율), ...). 비율은 그 시점 보유 수량 대비, 마지막 단계는 전량.
+    # 예: ((0.05, 0.5), (0.12, 1.0)) → -5%에 절반, -12%에 나머지 전부. 지정 시 stop_pct·stop_atr·trail_atr 대신 쓴다.
+    stop_levels: tuple | None = None
     trail_atr: float | None = None      # 고점 대비 ATR 배수 추적손절
     max_hold: int = 5                   # 최대 보유 거래일
     exit_next_open: bool = False        # 다음날 시가 청산(변동성 돌파)
+
+    def tps(self) -> list:
+        """익절 단계 [(수익률, 진입 수량 대비 비율), ...]."""
+        if self.tp_levels:
+            return sorted((float(a), float(b)) for a, b in self.tp_levels)
+        return [(self.tp_pct, self.tp_frac)] if self.tp_pct else []
+
+    def stops(self) -> list:
+        """분할 손절 단계 [(손실률, 보유 수량 대비 비율), ...]. 비어 있으면 stop_price 한 단계 손절."""
+        if not self.stop_levels:
+            return []
+        lv = sorted((float(a), float(b)) for a, b in self.stop_levels)
+        lv[-1] = (lv[-1][0], 1.0)               # 마지막 단계는 항상 전량
+        return lv
 
     def prepare(self, f: pd.DataFrame, m: pd.DataFrame | None = None):
         """f=add_features 결과, m=market_features 결과(f와 같은 날짜 인덱스).
@@ -56,12 +76,27 @@ class Strategy:
         return [shift(ref, n) for n in self.ladder_ticks]
 
     def stop_price(self, entry: float, atr: float) -> float:
+        """첫 손절선(분할 손절이면 첫 단계 가격)."""
+        if self.stop_levels:
+            return entry * (1 - self.stops()[0][0])
         if self.stop_atr and atr == atr and atr > 0:
             s = entry - self.stop_atr * atr
             if self.stop_pct:
                 s = max(s, entry * (1 - self.stop_pct))
             return s
         return entry * (1 - (self.stop_pct or 0.99))
+
+
+def tp_left(qty: int, base: float, sold: list, levels: list) -> list:
+    """익절 단계별 남은 매도 수량. 단계 수량 = 진입 수량(base) × 비율(1 이상이면 전량), 합계는 보유 수량 이하."""
+    out, left = [], qty
+    for i, (_, frac) in enumerate(levels):
+        done = sold[i] if i < len(sold) else 0
+        want = qty + sum(sold) if frac >= 1 else max(1, int(base * frac + 0.5))
+        q = max(min(want - done, left), 0)
+        out.append(q)
+        left -= q
+    return out
 
 
 def tradable(f: pd.DataFrame, min_price: float = 1000) -> pd.Series:

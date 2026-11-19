@@ -268,7 +268,9 @@ class KisClient:
                 q = int(float(r.get("hldg_qty") or 0))
                 if q > 0:
                     holdings[r["pdno"]] = {"qty": q, "avg": float(r.get("pchs_avg_pric") or 0),
-                                           "name": r.get("prdt_name", "")}
+                                           "name": r.get("prdt_name", ""),
+                                           "price": float(r.get("prpr") or 0),
+                                           "pnl_rt": float(r.get("evlu_pfls_rt") or 0)}
             o2 = d.get("output2") or [{}]
             summary = o2[0] if isinstance(o2, list) else o2
             if d.get("_tr_cont") not in ("M", "F"):

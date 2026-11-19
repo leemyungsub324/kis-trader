@@ -187,6 +187,9 @@ def main():
             P(f"- 주문 {o['t']} {o['kind']} {o['side']} {o['qty']}주 @{o['px']}{touched}")
         for x in fills[c]:
             P(f"- 체결 {x['t']} {x['side']} {x['qty']}주 @{won(x['px'])} ({x['why']})")
+        for r in today:                             # 엔진의 미체결 진단·사다리 기준 로그
+            if c in r["msg"] and any(k in r["msg"] for k in ("미체결 진단", "미체결 매수 정리", "사다리 ", "손절 ")):
+                P(f"- 로그 {r['ts'][11:19]} {r['msg']}")
         bq = sum(o["qty"] for o in orders[c] if o["side"] == "buy" and o["kind"] == "entry")
         fq = sum(x["qty"] for x in fills[c] if x["side"] == "buy")
         if bq:
@@ -253,7 +256,7 @@ def main():
     sp = st.get("positions", {}) if same else {}
     if sp:
         P(f"- 엔진 보유 상태(state.json {st.get('date')}): " + "; ".join(
-            f"{label(c)} {p['qty']}주 {p['days']}일째 손절 {won(p['stop'])} 익절주문 {'있음' if p.get('tp_order') else '없음'}"
+            f"{label(c)} {p['qty']}주 {p['days']}일째 손절 {won(p['stop'])} 익절주문 {len(p.get('tp_orders') or {}) or (1 if p.get('tp_order') else 0)}건"
             for c, p in sp.items()))
         diff = {c for c in sp} ^ set(held)
         if diff:

@@ -5,7 +5,8 @@
   시가가 주문가보다 낮게 시작하면 시가에 체결.
 - 손절: 저가가 손절가 이하이면 min(손절가, 시가)에서 슬리피지를 더 빼고 체결.
 - 익절 지정가: 진입 당일은 체결로 보지 않는다(고가가 진입 전인지 후인지 알 수 없음).
-- 같은 날 손절·익절이 모두 닿으면 손절로 처리.
+- 같은 날 손절·익절이 모두 닿으면 손절로 처리(분할 손절 단계가 하나라도 닿은 날은 익절을 보지 않음).
+- 분할 익절(tp_levels)·분할 손절(stop_levels)은 단계별로 그 가격에 체결(갭이면 시가).
 - 비용: 매수·매도 수수료, 매도 시 증권거래세.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .indicators import add_features
+from .strategies.base import tp_left
 from .regime import market_features
 from .ticks import shift, tick_size
 
@@ -41,6 +43,9 @@ class Pos:
     atr: float
     high: float
     tp_done: bool = False
+    base: float = 0.0                   # 익절 단계 수량의 기준(진입 수량, 부분 손절 시 비율만큼 축소)
+    tp_sold: list = field(default_factory=list)
+    sl_done: int = 0
 
 
 @dataclass
@@ -122,6 +127,27 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
     orders = {s.name: [0, 0] for s in strategies}
     last_px: dict[str, float] = {}
 
+    def stop_levels(p: Pos, s, o: float, l: float, i: int) -> bool:
+        """분할 손절. 닿은 단계마다 그 가격(갭이면 시가)에 판다. 하나라도 닿았으면 True."""
+        lv = s.stops()
+        hit = p.sl_done
+        while hit < len(lv) and l <= p.entry * (1 - lv[hit][0]):
+            hit += 1
+        if hit == p.sl_done:
+            return False
+        for k in range(p.sl_done, hit):
+            if p.qty <= 0:
+                break
+            px = min(p.entry * (1 - lv[k][0]), o) * (1 - c.slip_stop)
+            frac = lv[k][1]
+            q = p.qty if frac >= 1 else min(p.qty, max(1, int(p.qty * frac + 0.5)))
+            before = p.qty
+            sell(p, q, px, i, "손절" if frac >= 1 else f"손절{k + 1}")
+            if p.qty > 0:
+                p.base = p.base * p.qty / before
+        p.sl_done = hit
+        return True
+
     def sell(p: Pos, qty: int, px: float, i: int, why: str):
         nonlocal cash
         cash += qty * px * (1 - c.fee - c.tax)
@@ -141,13 +167,21 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
             s = S[p.strat]
             if s.exit_next_open:
                 sell(p, p.qty, o * (1 - c.slip_close), i, "시가청산")
-            elif l <= p.stop:
+            elif not s.stops() and l <= p.stop:
                 sell(p, p.qty, min(p.stop, o) * (1 - c.slip_stop), i, "손절")
             else:
-                if p.tp and not p.tp_done and h >= p.tp:
-                    q = p.qty if s.tp_frac >= 1 else max(1, int(p.qty * s.tp_frac))
-                    sell(p, q, max(p.tp, o), i, "익절")
-                    p.tp_done = True
+                stopped = bool(s.stops()) and stop_levels(p, s, o, l, i)
+                tps = s.tps()
+                if tps and not stopped and not p.tp_done and p.qty > 0:
+                    left = tp_left(p.qty, p.base or p.qty, p.tp_sold, tps)
+                    for k, ((pct, _), q) in enumerate(zip(tps, left)):
+                        tpx = p.entry * (1 + pct)
+                        if q > 0 and h >= tpx:
+                            sell(p, q, max(tpx, o), i, "익절" if len(tps) == 1 else f"익절{k + 1}")
+                            p.tp_sold += [0] * (k + 1 - len(p.tp_sold))
+                            p.tp_sold[k] += q
+                    if not any(tp_left(p.qty, p.base or p.qty, p.tp_sold, tps)):
+                        p.tp_done = True
                 if p.qty > 0:
                     held = i - p.day_in
                     if P.exit[p.strat][i, j]:
@@ -220,9 +254,13 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
                 cash -= amt * (1 + c.fee)
                 a = P.ATR[k, j]
                 p = Pos(code, s.name, qty, entry, i, s.stop_price(entry, a),
-                        entry * (1 + s.tp_pct) if s.tp_pct else None, a, cl)
+                        entry * (1 + s.tp_pct) if s.tp_pct else None, a, cl, base=qty)
                 held_codes.add(code)
-                if s.entry in ("ladder", "open") and l <= p.stop:      # 진입 당일 손절
+                if s.entry in ("ladder", "open") and s.stops():          # 진입 당일 분할 손절
+                    stop_levels(p, s, float("inf"), l, i)
+                    if p.qty > 0:
+                        pos.append(p)
+                elif s.entry in ("ladder", "open") and l <= p.stop:      # 진입 당일 손절
                     sell(p, p.qty, p.stop * (1 - c.slip_stop), i, "손절")
                 else:
                     pos.append(p)

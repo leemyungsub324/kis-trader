@@ -193,7 +193,26 @@ def test_holiday_halts(tmp_path):
     b.set("069500", 30000, volume=0)
     e.st["plans"] = [{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 1, "range": 1}]
     e.open()
-    assert e.st["halt_entries"] and not b.sent
+    assert not e.st["holiday"] and "open" not in e.st["done"]        # 10:31 전에는 지연 개장일 수 있어 보류
+    clk.t = datetime.fromisoformat("2026-11-16 10:31:00")
+    e.open()
+    assert e.st["holiday"] and e.st["halt_entries"] and not b.sent
+
+
+def test_delayed_open_is_not_holiday(tmp_path):
+    """수능일처럼 10:00 개장이면 09:01 거래량 0 이어도 휴장으로 보지 않고 개장 후 정상 진행."""
+    e, b, clk = make(tmp_path)
+    b.set("069500", 30000, volume=0)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BEAR")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    assert not b.sent
+    clk.t = datetime.fromisoformat("2026-11-16 10:00:20")
+    b.set("069500", 30000)
+    e.open()
+    assert "open" in e.st["done"] and not e.st["holiday"] and not e.st["halt_entries"]
+    assert [p for _, side, _, p in b.sent if side == "buy"] == [9970, 9940, 9900]    # 개장 확인 뒤 사다리 매수
 
 
 def test_close_bet_scan_buys_and_sells_next_open(tmp_path):
@@ -307,6 +326,7 @@ def test_holiday_skips_time_exit(tmp_path):
                                    "exiting": False, "stop": 8500.0}
     b.set("069500", 30000, volume=0)
     b.set("000010", 10100)
+    clk.t = datetime.fromisoformat("2026-11-16 10:31:00")
     e.open()
     clk.t = datetime.fromisoformat("2026-11-16 15:00:00")
     e.closing(None)
@@ -379,3 +399,105 @@ def test_ladder_uses_actual_previous_close(tmp_path):
     b.set("000010", 10040, prev=10040, open_=10040)                  # 스캔 종가와 0.4% 차이
     e.open()
     assert [p for _, _, _, p in b.sent if True] == [10010, 9980, 9940]   # 실제 전일 종가 기준 -3/-6/-10틱
+
+
+# ------------------------------------------------------------ 분할 익절·손절
+STAGED = dict(tp_levels=((0.08, 0.3), (0.12, 0.3)), stop_levels=((0.05, 0.5), (0.12, 1.0)))
+
+
+def make_staged(tmp_path):
+    b, clk = FakeBroker(), Clock("2026-11-16 09:01:00")
+    b.set("069500", 30000)
+    e = Engine(b, [Reversal(**STAGED)], {"index_code": "069500"}, data_dir=str(tmp_path), now=clk)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BEAR")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    b.fill("1")                                                         # 80주 @9970
+    e.tick()
+    return e, b, clk
+
+
+def test_staged_take_profit_orders_and_next_day_replace(tmp_path):
+    e, b, clk = make_staged(tmp_path)
+    assert b.sent[-2:] == [("000010", "sell", 24, 10760), ("000010", "sell", 24, 11160)]   # +8% 30%, +12% 30%
+    b.fill("4")                                                         # 1단계 익절 체결
+    b.set("000010", 10770, prev=10000)
+    e.tick()
+    p = e.st["positions"]["000010"]
+    assert p["qty"] == 56 and p["tp_sold"] == [24] and not p["tp_done"]
+    rows = (tmp_path / "trades.csv").read_text().strip().splitlines()
+    assert rows[-1].endswith("익절1")
+    # 다음 날: 2단계만 다시 건다
+    clk.t = datetime.fromisoformat("2026-11-17 09:01:00")
+    b.set("000010", 10700, prev=10700)
+    e.st["plans"] = []
+    n = len(b.sent)
+    e.open()
+    assert b.sent[n:] == [("000010", "sell", 24, 11160)]
+    b.fill(str(b.n))
+    e.tick()
+    p = e.st["positions"]["000010"]
+    assert p["qty"] == 32 and p["tp_done"]                              # 나머지 40%는 계속 보유
+
+
+def test_staged_stop_half_then_rest(tmp_path):
+    e, b, clk = make_staged(tmp_path)
+    b.set("000010", 9470, prev=10000)                                   # 평단 9970 의 -5% 아래
+    e.tick()
+    assert b.sent[-1] == ("000010", "sell", 40, 0)                      # 절반 시장가
+    assert {"2", "3", "4", "5"} <= set(b.cancelled)                     # 남은 매수·익절 주문 취소
+    p = e.st["positions"]["000010"]
+    assert p["sl_done"] == 1 and not p["exiting"]
+    b.fill("6", 9460)
+    e.tick()                                                            # 같은 가격이면 추가 매도 없음
+    p = e.st["positions"]["000010"]
+    assert p["qty"] == 40 and p["base"] == 40
+    assert b.sent[-2:] == [("000010", "sell", 12, 10760), ("000010", "sell", 12, 11160)]   # 줄어든 수량으로 익절 재주문
+    rows = (tmp_path / "trades.csv").read_text().strip().splitlines()
+    assert rows[-1].endswith("손절1")
+    b.set("000010", 8770, prev=10000)                                   # -12% 아래 → 전량
+    e.tick()
+    assert b.sent[-1] == ("000010", "sell", 40, 0) and {"7", "8"} <= set(b.cancelled)
+    b.fill(str(b.n), 8760)
+    e.tick()
+    assert "000010" not in e.st["positions"]
+    assert (tmp_path / "trades.csv").read_text().strip().splitlines()[-1].endswith("손절")
+
+
+def test_staged_stop_gap_sells_all_at_once(tmp_path):
+    e, b, clk = make_staged(tmp_path)
+    b.set("000010", 8700, prev=10000)                                   # 두 단계를 한 번에 뚫음
+    e.tick()
+    assert b.sent[-1] == ("000010", "sell", 80, 0) and e.st["positions"]["000010"]["exiting"]
+
+
+def test_old_state_position_gets_staged_orders(tmp_path):
+    """이전 형식(tp_order 하나) 상태로 재시작해도 다음 개장 때 단계별 익절을 건다."""
+    b, clk = FakeBroker(), Clock("2026-11-17 09:01:00")
+    b.set("069500", 30000)
+    b.set("000010", 10000, prev=10000)
+    e = Engine(b, [Reversal(**STAGED)], {"index_code": "069500"}, data_dir=str(tmp_path), now=clk)
+    e.st.update(date="2026-11-16", regime="BEAR", positions={"000010": {
+        "strat": "reversal", "qty": 100, "entry": 10000.0, "days": 1, "atr": 300, "date_in": "2026-11-16",
+        "high": 10000, "tp_done": False, "tp_order": "99", "exiting": False, "stop": 8500.0}})
+    e.open()
+    assert b.sent == [("000010", "sell", 30, 10800), ("000010", "sell", 30, 11200)]
+    assert "tp_order" not in e.st["positions"]["000010"]
+
+
+def test_unfilled_entry_diagnostics(tmp_path, caplog):
+    e, b, clk = make(tmp_path)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BEAR")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    b.set("000010", 9930, prev=10000)                                   # 1단(9970)이 뚫렸는데 체결 없음
+    caplog.set_level("INFO", logger="engine")
+    e.tick()
+    assert "미체결 진단" not in caplog.text                             # 한 번은 체결 지연일 수 있어 기다림
+    e.tick()
+    assert "미체결 진단 000010 매수 @9970" in caplog.text
+    clk.t = datetime.fromisoformat("2026-11-16 15:00:00")
+    e.closing(None)
+    assert "미체결 매수 정리 000010 @9970 체결 0/80주, 주문 후 관측 최저가 9930" in caplog.text

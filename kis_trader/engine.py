@@ -16,13 +16,14 @@ import json
 import logging
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 
 from .indicators import add_features
 from .notify import NullNotifier
 from .regime import market_features
+from .strategies.base import tp_left
 from .ticks import shift
 
 log = logging.getLogger("engine")
@@ -94,9 +95,11 @@ class Engine:
             return
         for p in self.st["positions"].values():
             p["days"] += 1
-            p["tp_order"] = None
+            p["tp_orders"] = {}                     # 주문은 당일 유효 → 새 날 개장 때 다시 건다
+            p.pop("tp_order", None)
             p["exiting"] = False
-        self.st.update(date=today, orders=[], vb={}, done=[], halt_entries=False, equity0=0, holiday=False)
+        self.st.update(date=today, orders=[], vb={}, done=[], halt_entries=False, equity0=0, holiday=False,
+                       wait_open=False)
         self.save()
 
     def _once(self, step: str) -> bool:
@@ -229,6 +232,17 @@ class Engine:
             return
         idx = self.b.price(self.index_code)
         if idx["volume"] <= 0:
+            # 수능일·새해 첫 거래일은 10:00 개장이라 09:01 거래량 0 은 휴장이 아닐 수 있다.
+            # 판정 마감(holiday_check_until) 전에는 개장 단계를 되돌려 다음 루프에서 다시 확인한다.
+            t = self.now().strftime("%H:%M")
+            if t < self.cfg.get("holiday_check_until", "10:31"):
+                self.st["done"].remove("open")
+                if not self.st.get("wait_open"):
+                    log.info("지수 ETF 거래량 0 → 개장 지연일 수 있어 %s까지 재확인",
+                             self.cfg.get("holiday_check_until", "10:31"))
+                    self.st["wait_open"] = True
+                    self.save()
+                return
             log.info("지수 ETF 거래량 0 → 휴장으로 판단, 오늘은 쉼")
             self.st["halt_entries"] = True
             self.st["holiday"] = True                   # 마감 단계의 기간만료 매도도 건너뛴다
@@ -236,6 +250,8 @@ class Engine:
                 p["days"] = max(p["days"] - 1, 0)
             self.save()
             return
+        if self.st.pop("wait_open", False):
+            log.info("개장 확인 (지연 개장)")
         bal = self.b.balance()
         self.st["equity0"] = self._equity(bal)
         self._exit_overnight()                          # 장전 단계를 놓쳤을 때 대비
@@ -326,6 +342,8 @@ class Engine:
                     self._place(code, s.name, "buy", budget // px, px, "entry")
                 continue
             ref = prev if s.ladder_ref == "close" else q["price"]
+            log.info("사다리 %s: 전일종가 %d 시가 %d 현재가 %d, 주문 전까지 당일 저가 %d", code, prev, q["open"],
+                     q["price"], q.get("low", 0))
             for lim, w in zip(s.ladder_prices(ref, plan["atr"]), s.ladder_weights):
                 px = max(lim, int(q["lower"]))
                 qty = int(budget * w // px)
@@ -336,26 +354,48 @@ class Engine:
     def _meta(self, code, plan):
         self.st.setdefault("meta", {})[code] = {"atr": plan.get("atr", float("nan"))}
 
+    def _tp_left(self, p, s) -> list:
+        """익절 단계별로 아직 팔아야 할 수량."""
+        return tp_left(p["qty"], p.get("base") or p["qty"], p.get("tp_sold") or [], s.tps())
+
     def _place_tp(self, code, p):
+        """익절 지정가를 단계별로 건다. 이미 걸린 단계·끝난 단계는 건너뛴다."""
         s = self.S[p["strat"]]
-        if not s.tp_pct or p.get("tp_done") or p.get("exiting") or s.exit_next_open or p.get("tp_order"):
+        if not s.tps() or p.get("tp_done") or p.get("exiting") or s.exit_next_open:
             return
-        qty = p["qty"] if s.tp_frac >= 1 else max(1, int(p["qty"] * s.tp_frac))
-        px = shift(p["entry"] * (1 + s.tp_pct), 0)
+        if p.get("tp_order"):                       # 이전 형식(단일 익절 주문) 상태 → 단계 0 으로 본다
+            p.setdefault("tp_orders", {})["0"] = p.pop("tp_order")
+        tpo = p.setdefault("tp_orders", {})
         try:
-            q = self.b.price(code)
-            if q["upper"] and px > q["upper"]:
-                return                          # 상한가보다 높으면 주문 불가
-            r = self._place(code, p["strat"], "sell", qty, px, "tp", "익절")
-            p["tp_order"] = r["odno"]
+            q = None
+            for i, ((pct, _), qty) in enumerate(zip(s.tps(), self._tp_left(p, s))):
+                if qty <= 0 or str(i) in tpo:
+                    continue
+                px = shift(p["entry"] * (1 + pct), 0)
+                q = q or self.b.price(code)
+                if q["upper"] and px > q["upper"]:
+                    continue                        # 상한가보다 높으면 주문 불가
+                why = "익절" if len(s.tps()) == 1 else f"익절{i + 1}"
+                r = self._place(code, p["strat"], "sell", qty, px, "tp", why)
+                self.st["orders"][-1]["lvl"] = i
+                tpo[str(i)] = r["odno"]
         except Exception as e:
             log.warning("익절 주문 실패 %s: %s", code, e)
+
+    def _cancel_tps(self, code, p):
+        for odno in (p.get("tp_orders") or {}).values():
+            self._cancel(odno)
+        if p.get("tp_order"):
+            self._cancel(p["tp_order"])
+        p["tp_orders"] = {}
+        p.pop("tp_order", None)
 
     # ------------------------------------------------------------------ 장중
     def sync_fills(self):
         if not any(o["open"] for o in self.st["orders"]):
             return
         od = self.b.orders_today()
+        self._last_od = od
         for o in list(self.st["orders"]):
             r = od.get(o["odno"])
             if r is None:
@@ -382,23 +422,34 @@ class Engine:
             if p is None:
                 p = pos[code] = {"strat": o["strat"], "qty": 0, "entry": 0.0, "days": 0, "atr": atr,
                                  "date_in": self.st["date"], "high": avg, "tp_done": False,
-                                 "tp_order": None, "exiting": False}
+                                 "tp_orders": {}, "exiting": False, "base": 0, "tp_sold": [], "sl_done": 0}
             p["entry"] = (p["entry"] * p["qty"] + avg * qty) / (p["qty"] + qty)
             p["qty"] += qty
+            p["base"] = p.get("base", 0) + qty
             p["stop"] = s.stop_price(p["entry"], p["atr"])
-            if p["tp_order"]:                       # 수량·평단이 바뀌었으니 익절 주문 다시
-                self._cancel(p["tp_order"])
-                p["tp_order"] = None
+            self._cancel_tps(code, p)               # 수량·평단이 바뀌었으니 익절 주문 다시
             self._place_tp(code, p)
         else:
             p = pos.get(code)
             if p is None:
                 return
+            before = p["qty"]
             p["qty"] -= qty
-            if o["kind"] == "tp":
-                p["tp_done"] = True
             if p["qty"] <= 0:
                 del pos[code]
+                return
+            if o["kind"] == "tp":
+                lvl = o.get("lvl", 0)
+                sold = p.setdefault("tp_sold", [])
+                sold += [0] * (lvl + 1 - len(sold))
+                sold[lvl] += qty
+                if not any(self._tp_left(p, s)):
+                    p["tp_done"] = True
+            elif o["kind"] == "stop":
+                # 부분 손절: 익절 단계 수량도 남은 수량 비율만큼 줄인다. 매도가 끝나면 익절 주문을 다시 건다.
+                p["base"] = (p.get("base") or before) * p["qty"] / before
+                if o["filled"] + qty >= o["qty"]:
+                    self._place_tp(code, p)
 
     def _cancel(self, odno):
         for o in self.st["orders"]:
@@ -406,24 +457,34 @@ class Engine:
                 self.b.cancel(o["odno"], o["orgno"])
                 o["open"] = False
 
-    def _exit(self, code, why):
-        """포지션 전량 시장가 청산. 걸려 있는 익절·매수 주문은 먼저 취소한다."""
+    def _exit(self, code, why, frac: float = 1.0):
+        """시장가 청산(frac<1 이면 보유 수량의 그 비율만 = 부분 손절). 걸려 있는 익절·매수 주문은 먼저 취소한다."""
         p = self.st["positions"][code]
         for o in self.st["orders"]:
             if o["code"] == code and o["open"] and o["kind"] in ("tp", "entry"):
                 self.b.cancel(o["odno"], o["orgno"])
                 o["open"] = False
-        p["tp_order"] = None
+        p["tp_orders"] = {}
+        p.pop("tp_order", None)
         self.sync_fills()                           # 취소 직전 체결분 반영
         p = self.st["positions"].get(code)
         if p is None or p["qty"] <= 0:
             return
-        self._place(code, p["strat"], "sell", p["qty"], 0, "exit", why)
-        p["exiting"] = True
+        pending = sum(o["qty"] - o["filled"] for o in self.st["orders"]
+                      if o["code"] == code and o["open"] and o["side"] == "sell" and o["kind"] == "stop")
+        avail = p["qty"] - pending                  # 아직 체결 안 된 부분 손절 물량은 빼고 판다
+        qty = avail if frac >= 1 else min(max(1, int(p["qty"] * frac + 0.5)), avail)
+        if qty <= 0:
+            return
+        full = qty >= avail
+        self._place(code, p["strat"], "sell", qty, 0, "exit" if full else "stop", why)
+        if full:
+            p["exiting"] = True
 
     def tick(self):
         self._roll_day()
         self.sync_fills()
+        seen = {}
         for code, p in list(self.st["positions"].items()):
             if p.get("exiting"):
                 continue
@@ -435,12 +496,29 @@ class Engine:
                 continue
             if px <= 0:
                 continue
+            seen[code] = px
             p["high"] = max(p["high"], px)
+            lv = s.stops()
+            if lv:                                  # 분할 손절: 평단 대비 단계별
+                done = p.get("sl_done", 0)
+                hit = done
+                while hit < len(lv) and px <= p["entry"] * (1 - lv[hit][0]):
+                    hit += 1
+                if hit > done:
+                    p["sl_done"] = hit
+                    frac = lv[hit - 1][1]
+                    log.info("손절 %d단계 %s 현재가 %.0f (평단 %.0f, -%.0f%%) → 보유의 %.0f%% 매도",
+                             hit, code, px, p["entry"], lv[hit - 1][0] * 100, frac * 100)
+                    self._exit(code, "손절" if frac >= 1 else f"손절{hit}", frac)
+                if hit < len(lv):
+                    p["stop"] = p["entry"] * (1 - lv[hit][0])
+                continue
             if s.trail_atr and p["atr"] == p["atr"]:
                 p["stop"] = max(p["stop"], p["high"] - s.trail_atr * p["atr"])
             if s.stop_pct or s.stop_atr:
                 if px <= p["stop"]:
                     self._exit(code, "손절")
+        self._watch_entries(seen)
         for code, v in list(self.st["vb"].items()):
             s = self.S[v["strat"]]
             if code in self.st["positions"] or self._slots(s) <= 0 or self.st["halt_entries"]:
@@ -454,6 +532,37 @@ class Engine:
                 del self.st["vb"][code]
         self._loss_guard()
         self.save()
+
+    def _od_text(self, o) -> str:
+        r = (getattr(self, "_last_od", None) or {}).get(o["odno"])
+        if r is None:
+            return "증권사 주문조회에 이 주문번호 없음"
+        return f"증권사 주문조회 체결 {r['filled']}/{r['qty']}주 잔량 {r.get('remain', '?')} 취소 {r['cancelled']}"
+
+    def _watch_entries(self, seen: dict):
+        """미체결 매수 지정가 진단. 현재가가 주문가보다 낮은데(지정가가 뚫림) 두 번 연속 체결이 안 보이면
+        증권사 주문 상태와 함께 경고를 남긴다(주문당 한 번). 장중 관측 최저가도 기록해 마감 때 요약한다."""
+        for o in self.st["orders"]:
+            if not (o["open"] and o["kind"] == "entry" and o["side"] == "buy" and o["price"] > 0):
+                continue
+            code = o["code"]
+            if code not in seen:
+                try:
+                    seen[code] = self.b.price(code)["price"]
+                except Exception as e:
+                    log.warning("시세 조회 실패 %s: %s", code, e)
+                    seen[code] = 0
+            px = seen[code]
+            if px <= 0:
+                continue
+            o["min_seen"] = min(o.get("min_seen", px), px)
+            if px < o["price"] and o["filled"] < o["qty"]:
+                o["below"] = o.get("below", 0) + 1
+                if o["below"] == 2:
+                    log.warning("미체결 진단 %s 매수 @%d: 현재가 %d 가 주문가 아래인데 체결 %d/%d주 (%s)",
+                                code, o["price"], px, o["filled"], o["qty"], self._od_text(o))
+            else:
+                o["below"] = 0
 
     def _loss_guard(self):
         """당일 손실이 한도를 넘으면 신규 매수를 멈춘다(5분에 한 번 확인)."""
@@ -482,9 +591,19 @@ class Engine:
         if self.st.get("holiday"):
             log.info("휴장일 → 마감 단계(기간만료·규칙 청산, 종가 진입) 생략")
             return
-        # 1) 미체결 매수 취소
+        # 1) 미체결 매수 취소 (취소 전에 체결 상태를 한 번 더 맞추고, 남은 주문은 진단 기록)
+        self.sync_fills()
+        lows = {}
         for o in self.st["orders"]:
             if o["open"] and o["kind"] == "entry":
+                if o["side"] == "buy" and o["price"] > 0:
+                    try:
+                        lows.setdefault(o["code"], self.b.price(o["code"])["low"])
+                    except Exception:
+                        lows.setdefault(o["code"], 0)
+                    log.info("미체결 매수 정리 %s @%d 체결 %d/%d주, 주문 후 관측 최저가 %s, 당일 저가 %s (%s)",
+                             o["code"], o["price"], o["filled"], o["qty"], o.get("min_seen", "없음"),
+                             lows[o["code"]] or "?", self._od_text(o))
                 self.b.cancel(o["odno"], o["orgno"])
                 o["open"] = False
         self.sync_fills()
@@ -564,14 +683,20 @@ class Engine:
         if hh not in hours or mm >= "30":
             return False
         self._roll_day()
-        if self.st.get("holiday") or not self._once(f"brief{hh}"):
+        if self.st.get("holiday") or f"brief{hh}" in self.st["done"]:
+            return False
+        retry = getattr(self, "_brief_retry", None)
+        if retry and self.now() < retry:
             return False
         from .briefing import collect, render
         try:
             d = collect(self.b, self.st["positions"], bc.get("min_value", 3e9), bc.get("top", 5))
             if not d["idx"] or all(i["value"] <= 0 for i in d["idx"].values()):
-                log.info("지수 거래대금 0 → 휴장으로 보고 브리핑 생략")
+                # 장 시작 직후·지연 개장이면 아직 0 일 수 있으니 2분 뒤 다시 시도 (정각 후 30분까지)
+                log.info("지수 거래대금 0 → %s시 브리핑 2분 뒤 재시도", hh)
+                self._brief_retry = self.now() + timedelta(minutes=2)
                 return False
+            self._once(f"brief{hh}")
             at, prev = getattr(self, "_brief_prev", (None, {}))
             if at is None or (self.now() - at).total_seconds() > 5400:
                 prev = {}                       # 1시간 변화는 같은 날 직전 시각 브리핑이 있을 때만
@@ -604,6 +729,7 @@ class Engine:
     def run(self, universe_fn, poll: int = 20):
         """하루 종일 도는 메인 루프. universe_fn()은 종목 목록 DataFrame을 돌려준다."""
         uni, fails = None, 0
+        self.notify.start_commands({"/balance": self.balance_text})
         while True:
             self._beat()
             t = self.now().strftime("%H:%M")
@@ -620,7 +746,7 @@ class Engine:
                     self.preopen()
                 elif step == "intraday":
                     self.open()
-                    if not (self.st["halt_entries"] and not self.st["positions"]):
+                    if "open" in self.st["done"] and not (self.st["halt_entries"] and not self.st["positions"]):
                         self.tick()
                 elif step == "closing":
                     self.closing(uni)
@@ -643,6 +769,24 @@ class Engine:
                     self.notify.send("[중단] 연속 오류 10회 → 프로그램 종료. 미체결 주문과 잔고를 직접 확인하세요.")
                     raise
             time.sleep(poll)
+
+    def balance_text(self) -> str:
+        """텔레그램 /balance 응답: 예수금·평가금액·종목별 평가손익."""
+        bal = self.b.balance()
+        lines = [f"[잔고 {self.now():%m/%d %H:%M}]", f"평가금액 {bal['equity']:,.0f}원 | 예수금 {bal['cash']:,.0f}원"]
+        tot_cost = tot_val = 0.0
+        for code, h in bal["holdings"].items():
+            strat = self.st["positions"].get(code, {}).get("strat") or ("park" if code == self.index_code else "")
+            cost, val = h["avg"] * h["qty"], h.get("price", 0) * h["qty"]
+            tot_cost += cost
+            tot_val += val
+            lines.append(f"{h.get('name') or code}({code}) {h['qty']}주 평단 {h['avg']:,.0f} → {h.get('price', 0):,.0f} "
+                         f"{h.get('pnl_rt', 0):+.2f}% {strat}".rstrip())
+        if not bal["holdings"]:
+            lines.append("보유 종목 없음")
+        elif tot_cost:
+            lines.append(f"합계 평가손익 {tot_val - tot_cost:+,.0f}원 ({(tot_val / tot_cost - 1) * 100:+.2f}%)")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------ 운영 (v1 에서 이식)
     def _beat(self):

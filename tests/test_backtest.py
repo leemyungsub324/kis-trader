@@ -79,3 +79,22 @@ def test_equity_never_uses_more_than_cash():
     s = Always(name="t", ladder_ticks=(-1,), ladder_weights=(1.0,), max_positions=1, pos_weight=5.0, max_hold=2)
     r = backtest(data, [s], idx, cash=1_000_000)
     assert r.equity.min() > 0 and np.isfinite(r.equity).all()
+
+
+def test_staged_stop_and_take_profit():
+    # 진입 9970(100%) → 다음 날 저가 -5% 닿음: 절반 손절 → 그다음 날 +8% 닿음: 남은 수량 기준 30% 익절
+    data, idx = _data([10000, 10000, 9700, 10000, 10000], [10000, 10000, 9800, 10800, 10000],
+                      [10000, 9960, 9400, 9900, 10000], [10000, 9990, 9600, 10700, 10000])
+    s = Always(name="t", ladder_ticks=(-3,), ladder_weights=(1.0,), max_positions=1, pos_weight=0.5,
+               tp_levels=((0.08, 0.3), (0.12, 0.3)), stop_levels=((0.05, 0.5), (0.12, 1.0)), max_hold=3)
+    r = backtest(data, [s], idx, cash=1_000_000, costs=FREE)
+    t = r.trades
+    qty = int(500_000 // 9970)
+    first = t.iloc[0]
+    assert first.why == "손절1" and abs(first.exit - 9970 * 0.95) < 1e-6
+    tp = t[t.why == "익절1"].iloc[0]
+    assert abs(tp.exit - 9970 * 1.08) < 1e-6
+    half = qty - int(qty * 0.5 + 0.5)
+    sold_tp = t[t.why == "익절1"].pnl.size and int(round((tp.pnl / (tp.exit - tp.entry))))
+    assert sold_tp == max(1, int(half * 0.3 + 0.5))
+    assert t.iloc[-1].why == "기간만료"
