@@ -50,6 +50,25 @@ class Notifier:
         if self.enabled and handlers:
             threading.Thread(target=self._poll, args=(handlers,), daemon=True, name="tg-commands").start()
 
+    def handle(self, text: str, handlers: dict) -> None:
+        """'/명령 인자...' 한 줄을 처리해 답을 보낸다. 모르는 명령이나 일반 글에는 /help 로 답한다."""
+        words = text.strip().split()
+        if not words:
+            return
+        cmd, args = words[0].split("@")[0].lower(), words[1:]
+        fn = handlers.get(cmd) or handlers.get("/help")
+        log.info("텔레그램 명령 %s %s", cmd, " ".join(args)[:30])
+        if fn is None:
+            return
+        try:
+            out = fn(args)
+            if cmd not in handlers:
+                out = f"모르는 명령: {cmd[:20]}\n\n{out}"
+            self.send(out)
+        except Exception as e:
+            log.exception("명령 처리 실패 %s", cmd)
+            self.send(f"{cmd} 처리 실패: {type(e).__name__}")
+
     def _poll(self, handlers: dict) -> None:
         url = f"https://api.telegram.org/bot{self._token}/getUpdates"
         offset = None
@@ -68,14 +87,7 @@ class Notifier:
                     m = u.get("message") or {}
                     if str((m.get("chat") or {}).get("id", "")) != self._chat:
                         continue
-                    cmd = (m.get("text") or "").strip().split("@")[0].split(" ")[0].lower()
-                    fn = handlers.get(cmd)
-                    if fn:
-                        try:
-                            self.send(fn())
-                        except Exception as e:
-                            log.exception("명령 처리 실패 %s", cmd)
-                            self.send(f"{cmd} 처리 실패: {type(e).__name__}")
+                    self.handle(m.get("text") or "", handlers)
             except Exception as e:
                 log.warning("텔레그램 명령 수신 오류: %s", type(e).__name__)
                 time.sleep(10)

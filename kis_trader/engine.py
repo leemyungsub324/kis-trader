@@ -752,7 +752,8 @@ class Engine:
     def run(self, universe_fn, poll: int = 20):
         """하루 종일 도는 메인 루프. universe_fn()은 종목 목록 DataFrame을 돌려준다."""
         uni, fails = None, 0
-        self.notify.start_commands({"/balance": self.balance_text})
+        from .commands import Commands
+        self.notify.start_commands(Commands(self).handlers())
         while True:
             self._beat()
             t = self.now().strftime("%H:%M")
