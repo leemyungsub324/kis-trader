@@ -3,8 +3,10 @@
   preopen (08:50)  전일 종가베팅 물량을 시장가 매도로 접수 → 시가(동시호가)에 체결
   open    (09:01~) 전일 스캔 결과로 지정가 분할 매수 주문, 보유 종목 익절 지정가 주문
   tick    (장중)   체결 반영, 손절 감시, 변동성 돌파 감시
-  closing (14:58~) 미체결 매수 취소, 기간만료·규칙 청산, 종가베팅 스캔·매수
-  eod     (15:40~) 일봉 갱신 후 다음날 매수 후보 계산
+  closing (14:58~) 기간만료·규칙 청산, 종가베팅 스캔·매수. 미체결 사다리 매수는 종가 단일가까지 유지
+                   (종가베팅이 돌 때만 현금 확보를 위해 취소)
+  post    (15:20~) 체결 반영 (종가 단일가 체결 포함)
+  eod     (15:40~) 남은 매수 주문 정리, 일봉 갱신 후 다음날 매수 후보 계산
 
 상태는 state.json에 저장하므로 중간에 프로그램을 껐다 켜도 이어서 동작한다.
 이 엔진이 직접 매수한 종목만 관리하고, 계좌의 다른 보유 종목은 건드리지 않는다.
@@ -363,6 +365,8 @@ class Engine:
         s = self.S[p["strat"]]
         if not s.tps() or p.get("tp_done") or p.get("exiting") or s.exit_next_open:
             return
+        if self.now().strftime("%H:%M") >= "15:30":
+            return                                  # 장 마감 뒤 체결분(종가 단일가)은 다음 개장 때 건다
         if p.get("tp_order"):                       # 이전 형식(단일 익절 주문) 상태 → 단계 0 으로 본다
             p.setdefault("tp_orders", {})["0"] = p.pop("tp_order")
         tpo = p.setdefault("tp_orders", {})
@@ -591,22 +595,17 @@ class Engine:
         if self.st.get("holiday"):
             log.info("휴장일 → 마감 단계(기간만료·규칙 청산, 종가 진입) 생략")
             return
-        # 1) 미체결 매수 취소 (취소 전에 체결 상태를 한 번 더 맞추고, 남은 주문은 진단 기록)
+        # 1) 미체결 매수: 백테스트처럼 장 마감(종가 단일가)까지 살려 둔다. 종가베팅이 돌 때만 현금 확보를 위해 취소.
         self.sync_fills()
-        lows = {}
-        for o in self.st["orders"]:
-            if o["open"] and o["kind"] == "entry":
-                if o["side"] == "buy" and o["price"] > 0:
-                    try:
-                        lows.setdefault(o["code"], self.b.price(o["code"])["low"])
-                    except Exception:
-                        lows.setdefault(o["code"], 0)
-                    log.info("미체결 매수 정리 %s @%d 체결 %d/%d주, 주문 후 관측 최저가 %s, 당일 저가 %s (%s)",
-                             o["code"], o["price"], o["filled"], o["qty"], o.get("min_seen", "없음"),
-                             lows[o["code"]] or "?", self._od_text(o))
-                self.b.cancel(o["odno"], o["orgno"])
-                o["open"] = False
-        self.sync_fills()
+        closers = [s for s in self.S.values() if s.entry == "close" and self.st["regime"] in s.regimes]
+        betting = bool(closers) and universe is not None and not self.st["halt_entries"]
+        left = [o for o in self.st["orders"] if o["open"] and o["kind"] == "entry"]
+        if betting:
+            self._close_entry_orders(left, "취소")
+            self.sync_fills()
+        elif left:
+            log.info("미체결 매수 %d건은 종가 단일가까지 유지 (%s)", len(left),
+                     ", ".join(f"{o['code']}@{o['price']}" for o in left))
         self.st["vb"] = {}
         # 2) 기간만료·규칙 청산
         mkt = None
@@ -626,10 +625,34 @@ class Engine:
             if p["days"] >= 1 and bool(ex.iloc[-1]):    # 규칙 청산은 매수 다음 날부터(백테스트와 같음)
                 self._exit(code, "규칙청산")
         # 3) 종가 진입 전략(종가베팅)
-        closers = [s for s in self.S.values() if s.entry == "close" and self.st["regime"] in s.regimes]
-        if closers and universe is not None and not self.st["halt_entries"]:
+        if betting:
             self._close_entries(closers, universe, deadline)
         self.save()
+
+    def _close_entry_orders(self, orders, how: str):
+        """매수 주문 정리. how="취소"면 증권사에 취소를 보내고, "만료"면 장 마감으로 소멸한 주문을 기록만 닫는다.
+        주문별 체결·관측 최저가·당일 저가를 남겨 미체결 원인을 볼 수 있게 한다."""
+        lows = {}
+        for o in orders:
+            if o["side"] == "buy" and o["price"] > 0:
+                try:
+                    lows.setdefault(o["code"], self.b.price(o["code"])["low"])
+                except Exception:
+                    lows.setdefault(o["code"], 0)
+                log.info("미체결 매수 정리(%s) %s @%d 체결 %d/%d주, 주문 후 관측 최저가 %s, 당일 저가 %s (%s)",
+                         how, o["code"], o["price"], o["filled"], o["qty"], o.get("min_seen", "없음"),
+                         lows[o["code"]] or "?", self._od_text(o))
+            if how == "취소":
+                self.b.cancel(o["odno"], o["orgno"])
+            o["open"] = False
+
+    def expire_entries(self):
+        """장 마감 뒤: 체결을 마지막으로 맞추고, 종가 단일가까지 남아 있던 매수 주문을 닫는다(당일 주문은 이미 소멸)."""
+        self.sync_fills()
+        left = [o for o in self.st["orders"] if o["open"] and o["kind"] == "entry"]
+        if left:
+            self._close_entry_orders(left, "만료")
+            self.save()
 
     def _close_entries(self, strats, universe, deadline):
         mkt = self._market()
@@ -754,7 +777,7 @@ class Engine:
                 elif step == "post":
                     self.sync_fills()
                 elif step == "eod" and self._once("eod"):
-                    self.sync_fills()
+                    self.expire_entries()
                     self.eod_scan(uni)
                     uni = None
                     self._daily_summary()

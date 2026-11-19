@@ -188,7 +188,7 @@ def main():
         for x in fills[c]:
             P(f"- 체결 {x['t']} {x['side']} {x['qty']}주 @{won(x['px'])} ({x['why']})")
         for r in today:                             # 엔진의 미체결 진단·사다리 기준 로그
-            if c in r["msg"] and any(k in r["msg"] for k in ("미체결 진단", "미체결 매수 정리", "사다리 ", "손절 ")):
+            if c in r["msg"] and any(k in r["msg"] for k in ("미체결 진단", "미체결 매수", "사다리 ", "손절 ")):
                 P(f"- 로그 {r['ts'][11:19]} {r['msg']}")
         bq = sum(o["qty"] for o in orders[c] if o["side"] == "buy" and o["kind"] == "entry")
         fq = sum(x["qty"] for x in fills[c] if x["side"] == "buy")

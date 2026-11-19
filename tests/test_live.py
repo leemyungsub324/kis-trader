@@ -500,4 +500,44 @@ def test_unfilled_entry_diagnostics(tmp_path, caplog):
     assert "미체결 진단 000010 매수 @9970" in caplog.text
     clk.t = datetime.fromisoformat("2026-11-16 15:00:00")
     e.closing(None)
-    assert "미체결 매수 정리 000010 @9970 체결 0/80주, 주문 후 관측 최저가 9930" in caplog.text
+    assert "미체결 매수 3건은 종가 단일가까지 유지" in caplog.text and not b.cancelled
+    clk.t = datetime.fromisoformat("2026-11-16 15:40:00")
+    e.expire_entries()
+    assert "미체결 매수 정리(만료) 000010 @9970 체결 0/80주, 주문 후 관측 최저가 9930" in caplog.text
+    assert not any(o["open"] for o in e.st["orders"]) and not b.cancelled
+
+
+def test_ladder_kept_through_close_auction_and_filled_after_close(tmp_path):
+    """사다리 매수는 14:58에 취소하지 않고 종가 단일가까지 둔다. 15:30 체결분은 포지션에 반영하고 익절은 다음 개장 때."""
+    e, b, clk = make(tmp_path)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BEAR")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    clk.t = datetime.fromisoformat("2026-11-16 14:58:00")
+    e.closing(None)
+    assert not b.cancelled and all(o["open"] for o in e.st["orders"])
+    clk.t = datetime.fromisoformat("2026-11-16 15:31:00")
+    b.fill("1")                                                         # 종가 단일가에서 1단 체결
+    e.sync_fills()
+    p = e.st["positions"]["000010"]
+    assert p["qty"] == 80 and not p.get("tp_orders") and not [x for x in b.sent if x[1] == "sell"]
+    e.expire_entries()                                                  # 2·3단은 소멸 → 기록만 닫음
+    assert not any(o["open"] for o in e.st["orders"]) and not b.cancelled
+    clk.t = datetime.fromisoformat("2026-11-17 09:01:00")
+    b.set("000010", 10000, prev=10000)
+    e.st["plans"] = []
+    e.open()
+    assert b.sent[-1] == ("000010", "sell", 80, 11160)                  # 다음 개장 때 익절
+
+
+def test_ladder_cancelled_at_close_when_close_bet_runs(tmp_path):
+    """종가베팅이 도는 국면(BULL)에서는 현금 확보를 위해 14:58에 남은 매수를 취소한다."""
+    e, b, clk = make(tmp_path)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BULL")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    clk.t = datetime.fromisoformat("2026-11-16 14:58:00")
+    e.closing(pd.DataFrame({"code": []}))
+    assert {"1", "2", "3"} <= set(b.cancelled)
