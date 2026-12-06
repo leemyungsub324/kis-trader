@@ -23,6 +23,7 @@ class Strategy:
     gap_max: float = 0.05
     ladder_atr: tuple | None = None     # 지정 시 틱 대신 ATR 배수로 주문가 계산 (예: (-0.3, -0.6, -1.0))
     max_new_per_day: int = 99           # 하루 신규 진입 종목 수 상한(진입 시점 분산)
+    runner_slot: float = 1.0            # 익절 단계를 다 마친 잔여 물량(tp_done)이 차지하는 슬롯(0=슬롯에서 제외)
     vol_target: float | None = None     # 지정 시 종목 일변동성(ATR/종가)에 반비례해 비중 조절
     vb_k: float = 0.5
     # --- 청산 ---

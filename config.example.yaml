@@ -58,6 +58,10 @@ strategies:
     # confirm: mkt_up     # 지수가 오른 날에만 신호 인정 → 폭락 초입 진입을 피함(낙폭↓, 거래 수·수익↓)
     # vol_target: 0.04    # 변동성 큰 종목은 비중을 줄임(낙폭↓, 수익↓)
     # ladder_atr: [-0.2, -0.5, -0.8]   # 틱 대신 ATR 배수로 주문가 계산(체결률↓, 거래당 수익↑)
+  # legacy:               # 이관 보유: 엔진이 사지 않은 종목에 매도 규칙만 적용 (scripts/adopt.py 로 등록)
+  #   tp_levels: [[0.08, 0.3], [0.12, 0.3]]
+  #   stop_pct: 0.15
+  #   max_hold: 20
   surge:                  # S. 급등주 종가베팅 (장 마감 직전 매수 → 다음날 시가 매도)
     max_positions: 3
     pos_weight: 0.15

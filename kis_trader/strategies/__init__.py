@@ -1,11 +1,13 @@
 from .base import Strategy
 from .breakout import Breakout
+from .hold import Hold
 from .pullback import Pullback
 from .reversal import Reversal
 from .surge import Surge
 from .vb import VolBreakout
 
-REGISTRY = {"reversal": Reversal, "surge": Surge, "breakout": Breakout, "pullback": Pullback, "vb": VolBreakout}
+REGISTRY = {"reversal": Reversal, "surge": Surge, "breakout": Breakout, "pullback": Pullback, "vb": VolBreakout,
+            "legacy": Hold}
 DEFAULT = ("reversal", "surge")   # 검증에서 기대값이 양(+)이었던 전략만 기본 사용
 
 

@@ -201,7 +201,8 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
             reg = P.regime[k]
             if reg not in s.regimes:
                 continue
-            slots = s.max_positions - sum(1 for p in pos if p.strat == s.name)
+            used = sum(s.runner_slot if p.tp_done else 1.0 for p in pos if p.strat == s.name)
+            slots = int(s.max_positions - used + 1e-9)
             if slots <= 0:
                 continue
             cand = np.flatnonzero(P.sig[s.name][k])

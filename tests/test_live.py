@@ -593,3 +593,24 @@ def test_old_state_base_counts_already_sold_tp(tmp_path):
     _held(e, b, qty=168, tp_sold=[72])
     e.open()
     assert [x for x in b.sent if x[1] == "sell"] == [("000010", "sell", 72, 11200)]
+
+
+def test_legacy_position_gets_exit_rules_without_using_reversal_slots(tmp_path):
+    from kis_trader.strategies.hold import Hold
+    b, clk = FakeBroker(), Clock("2026-11-16 09:01:00")
+    b.set("069500", 30000)
+    e = Engine(b, [Reversal(max_positions=1), Hold(tp_levels=((0.08, 0.3), (0.12, 0.3)))], {"index_code": "069500"},
+               data_dir=str(tmp_path), now=clk)
+    e.st.update(date="2026-11-13", regime="BEAR", positions={"005930": {
+        "strat": "legacy", "qty": 4, "entry": 213250.0, "days": 0, "atr": float("nan"), "date_in": "2026-11-13",
+        "high": 188800, "tp_done": False, "exiting": False, "stop": 213250 * 0.85, "base": 4}},
+        plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}])
+    b.set("005930", 190000, prev=190000)
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    sells = [x for x in b.sent if x[1] == "sell"]
+    assert sells == [("005930", "sell", 1, 230000), ("005930", "sell", 1, 238500)]        # +8%·+12% 1주씩
+    assert [x[3] for x in b.sent if x[1] == "buy"] == [9970, 9940, 9900]                   # reversal 슬롯은 그대로
+    b.set("005930", 181000, prev=190000)                                                    # -15% 아래
+    e.tick()
+    assert b.sent[-1] == ("005930", "sell", 4, 0)
