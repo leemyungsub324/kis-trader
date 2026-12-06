@@ -9,7 +9,11 @@
   /daily [N]       최근 N거래일 일별 평가손익·실현손익·하루 변화 (기본 3)
   /plans           다음 거래일 매수 후보
   /status          엔진 상태: 날짜·국면·진행 단계·매수 중단 여부·마지막 동작 시각
+  /stop            [안전장치] 신규 매수 중단 + 미체결 매수 취소 (보유 종목 익절·손절은 계속, /resume 까지 유지)
+  /resume          /stop 해제 (오늘 이미 멈췄으면 다음 거래일 개장부터 매수)
+  /sellall         [안전장치] 보유 전 종목 시장가 매도 + /stop. 장중에만, 60초 안에 "/sellall 확인" 을 다시 보내야 실행
 
+조회 명령은 주문을 내지 않는다. /stop·/sellall 은 파일(data/STOP, data/SELLALL)만 남기고 매매 루프가 20초 안에 처리한다.
 손익은 trades.csv 의 체결가로 이동평균 평단을 계산하고 수수료·거래세(지수 ETF 는 세금 없음)를 뺀 추정치다.
 """
 from __future__ import annotations
@@ -42,11 +46,13 @@ class Commands:
         c = engine.cfg.get("costs") or {}
         self.fee, self.tax = float(c.get("fee", 0.00015)), float(c.get("tax", 0.0020))
         self._names = None
+        self._sellall_at = 0.0
 
     def handlers(self) -> dict:
         return {"/help": self.help, "/start": self.help, "/balance": lambda a: self.e.balance_text(),
                 "/pos": self.pos, "/orders": self.orders, "/trades": self.trades, "/pnl": self.pnl,
-                "/daily": self.daily, "/plans": self.plans, "/status": self.status}
+                "/daily": self.daily, "/plans": self.plans, "/status": self.status,
+                "/stop": self.stop, "/resume": self.resume, "/sellall": self.sellall}
 
     # ------------------------------------------------------------------ 공통
     def name(self, code: str) -> str:
@@ -276,3 +282,39 @@ class Commands:
                 f"보유 {len(st['positions'])}종목 | 미체결 {sum(1 for o in st['orders'] if o['open'])}건 | "
                 f"후보 {len(st.get('plans', []))}건 | 마지막 동작 {age or '?'}"
                 + (f"\n⚠ {', '.join(flags)}" if flags else ""))
+
+
+    # ------------------------------------------------------------------ 안전장치
+    def _path(self, name: str) -> str:
+        return os.path.join(self.e.data_dir, name)
+
+    def stop(self, args=()) -> str:
+        with open(self._path("STOP"), "w") as f:
+            f.write(self.e.now().isoformat())
+        n = sum(1 for o in self.e.st["orders"] if o["open"] and o["side"] == "buy")
+        return (f"[STOP] 신규 매수를 멈춥니다. 미체결 매수 {n}건은 20초 안에 취소됩니다(장 시간 중).\n"
+                f"보유 {len(self.e.st['positions'])}종목의 익절·손절 매도는 계속합니다. 해제: /resume")
+
+    def resume(self, args=()) -> str:
+        if not os.path.exists(self._path("STOP")):
+            return "STOP 상태가 아닙니다."
+        os.remove(self._path("STOP"))
+        today = self.e.st.get("halt_entries") and "open" in self.e.st.get("done", [])
+        return ("[재개] STOP 해제. " + ("오늘은 이미 매수 단계가 지나 다음 거래일 개장부터 매수합니다."
+                                         if today else "다음 매수 단계부터 정상 동작합니다."))
+
+    def sellall(self, args=()) -> str:
+        pos = self.e.st["positions"]
+        if not pos:
+            return "보유 종목이 없습니다. 매수만 멈추려면 /stop"
+        if self.e.phase(self.e.now().strftime("%H:%M")) not in ("intraday", "closing") \
+                or self.e.now().weekday() >= 5:
+            return "전량 매도는 장중(09:01~15:20)에만 가능합니다. 매수만 멈추려면 /stop"
+        names = ", ".join(f"{self.name(c)} {p['qty']}주" for c, p in pos.items())
+        if [a.strip() for a in args][:1] == ["확인"] and time.time() - self._sellall_at <= 60:
+            self._sellall_at = 0.0
+            with open(self._path("SELLALL"), "w") as f:
+                f.write(self.e.now().isoformat())
+            return f"[전량 매도] 20초 안에 시장가 매도 주문을 냅니다: {names}\n이후 신규 매수도 중단(STOP). 재개: /resume"
+        self._sellall_at = time.time()
+        return f"⚠ 보유 전 종목을 시장가로 팝니다: {names}\n실행하려면 60초 안에 \"/sellall 확인\" 을 보내세요."

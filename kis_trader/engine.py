@@ -815,6 +815,53 @@ class Engine:
         finally:
             self.save()
 
+    # ------------------------------------------------------------------ 텔레그램 안전장치
+    def _safety(self, t: str):
+        """텔레그램 /stop·/sellall 이 남긴 파일을 매매 루프(메인 스레드)에서 처리한다.
+
+        STOP 파일: 신규 매수 중단 + 미체결 매수 취소(보유 종목의 익절·손절 매도는 계속). 파일이 있는 동안 매일 유지.
+        SELLALL 파일: 장중(09:01~15:20)이면 보유 전 종목 시장가 매도 후 STOP 도 만든다. 10분 넘게 묵은 요청은 버린다."""
+        stop = os.path.join(self.data_dir, "STOP")
+        sell = os.path.join(self.data_dir, "SELLALL")
+        if os.path.exists(sell):
+            age = time.time() - os.path.getmtime(sell)
+            if age > 600:
+                os.remove(sell)
+                log.warning("전량 매도 요청이 %.0f분 묵어 버림", age / 60)
+                self.notify.send("[안전장치] 전량 매도 요청이 처리 전에 10분이 지나 취소했습니다. 필요하면 장중에 다시 /sellall")
+            elif self.phase(t) in ("intraday", "closing"):
+                os.remove(sell)
+                open(stop, "w").write(self.now().isoformat())
+                self._roll_day()
+                codes = [c for c, p in self.st["positions"].items() if not p.get("exiting")]
+                done = []
+                for code in codes:
+                    try:
+                        self._exit(code, "수동청산")
+                        done.append(code)
+                    except Exception as e:
+                        log.warning("수동청산 주문 실패 %s: %s", code, e)
+                log.warning("텔레그램 /sellall → %d종목 시장가 매도 %s", len(done), done)
+                self.notify.send(f"[안전장치] 전량 시장가 매도 주문 {len(done)}/{len(codes)}종목 접수: {', '.join(done) or '없음'}\n"
+                                 "신규 매수도 중단(STOP). 재개: /resume")
+        if os.path.exists(stop) and not self.st.get("stop_applied") == self.st.get("date"):
+            self._roll_day()
+            self.st["halt_entries"] = True
+            self.st["vb"] = {}
+            n = 0
+            for o in self.st["orders"]:
+                if o["open"] and o["side"] == "buy" and o["kind"] in ("entry", "park"):
+                    try:
+                        self.b.cancel(o["odno"], o["orgno"])
+                        o["open"] = False
+                        n += 1
+                    except Exception as e:
+                        log.warning("매수 취소 실패 %s: %s", o["code"], e)
+            self.st["stop_applied"] = self.st["date"]
+            self.save()
+            log.warning("STOP → 신규 매수 중단, 미체결 매수 %d건 취소", n)
+            self.notify.send(f"[안전장치] 신규 매수 중단. 미체결 매수 {n}건 취소. 보유 종목 익절·손절은 계속합니다. 재개: /resume")
+
     def phase(self, t: str) -> str:
         """HH:MM → 그 시각에 할 일. 구간 사이(08:45~08:50, 09:00~09:01)는 아무것도 하지 않는다.
         (예전에는 이 틈이 마감 분기로 떨어져 08:45에 closing 이 돌고, 정작 14:58에는 건너뛰었다.)"""
@@ -844,6 +891,7 @@ class Engine:
                 if not wd or t < "08:45" or t >= "18:00":
                     time.sleep(60)
                     continue
+                self._safety(t)
                 if uni is None:
                     uni = universe_fn()
                 self.brief(t)

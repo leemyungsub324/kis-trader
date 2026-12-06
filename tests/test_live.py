@@ -677,3 +677,58 @@ def test_load_cfg_takes_keys_for_current_env_from_dotenv_vars(tmp_path, monkeypa
     assert cfg["app_key"] == "live" and cfg["account"] == "12345678-01" and "app_secret" not in cfg
     p.write_text("env: mock\n", encoding="utf-8")
     assert load_cfg(str(p))["app_key"] == "paper"
+
+
+def test_telegram_stop_cancels_buys_keeps_sells_and_resume(tmp_path):
+    from kis_trader.commands import Commands
+    e, b, clk = make(tmp_path)
+    e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 10000, "atr": 300, "range": 400}],
+                regime="BEAR")
+    b.set("000010", 9950, prev=10000, open_=9950)
+    e.open()
+    b.fill("1")
+    e.tick()                                                           # 80주 체결 → 익절 주문
+    c = Commands(e)
+    assert "신규 매수를 멈춥니다" in c.stop()
+    e._safety("10:00")
+    assert e.st["halt_entries"] and {"2", "3"} <= set(b.cancelled)    # 남은 사다리 매수 취소
+    tp = [o for o in e.st["orders"] if o["kind"] == "tp"]
+    assert tp and all(o["open"] for o in tp)                           # 익절 주문은 유지
+    n = len(b.cancelled)
+    e._safety("10:00")
+    assert len(b.cancelled) == n                                       # 같은 날 반복 처리 안 함
+    assert "STOP 해제" in c.resume() and not (tmp_path / "STOP").exists()
+    assert "STOP 상태가 아닙니다" in c.resume()
+
+
+def test_telegram_sellall_needs_confirmation_and_market_hours(tmp_path):
+    from kis_trader.commands import Commands
+    e, b, clk = make(tmp_path, "2026-11-16 10:00:00")
+    c = Commands(e)
+    assert "보유 종목이 없습니다" in c.sellall()
+    e.st["date"] = "2026-11-16"
+    e.st["positions"] = {"000010": {"strat": "reversal", "qty": 80, "entry": 9970.0, "days": 1, "atr": 300,
+                                    "date_in": "2026-11-13", "high": 10000, "tp_done": False, "exiting": False,
+                                    "stop": 8474.5, "base": 80, "tp_sold": []}}
+    b.set("000010", 9800)
+    assert "확인" in c.sellall() and not (tmp_path / "SELLALL").exists()   # 첫 요청은 확인만
+    assert "전량 매도" in c.sellall(["확인"]) and (tmp_path / "SELLALL").exists()
+    e._safety("10:00")
+    assert b.sent[-1] == ("000010", "sell", 80, 0)                       # 시장가 매도
+    assert (tmp_path / "STOP").exists() and e.st["halt_entries"] and not (tmp_path / "SELLALL").exists()
+    clk.t = clk.t.replace(hour=16)
+    assert "장중" in c.sellall(["확인"])
+
+
+def test_stale_sellall_request_is_dropped(tmp_path):
+    import os
+    import time as _t
+    e, b, clk = make(tmp_path)
+    e.st["positions"] = {"000010": {"strat": "reversal", "qty": 80, "entry": 9970.0, "days": 1, "atr": 300,
+                                    "date_in": "2026-11-13", "high": 10000, "tp_done": False, "exiting": False,
+                                    "stop": 8474.5}}
+    f = tmp_path / "SELLALL"
+    f.write_text("x")
+    os.utime(f, (_t.time() - 700, _t.time() - 700))
+    e._safety("10:00")
+    assert not f.exists() and not any(x[1] == "sell" for x in b.sent)

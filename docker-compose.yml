@@ -5,7 +5,7 @@ services:
       target: runtime
     image: kis-trader:local
     # 모의투자 실접속 검증 완료 → 실주문 전송. 주문 없이 돌리려면 ["run", "--dry-run"].
-    command: ["run"]
+    command: ["run", "--real-money"]   # 2026-12-07 실전 주문 시작 (env: real). 주문 없이 보려면 ["run", "--dry-run"]
     container_name: kis-trader
     restart: unless-stopped
     user: "1000:1000"
