@@ -169,7 +169,47 @@ class Engine:
                   and o["open"] and o["code"] not in self.st["positions"]})
         return int(s.max_positions - n + 1e-9)
 
+    def _buy_cap(self, code, qty, price) -> int:
+        """설정 limits(계좌 자산 대비 비율)에 맞춰 매수 수량을 줄인다. 기준 자산은 그날 개장 때 자산(equity0).
+
+        order_frac: 주문 1건 금액 / position_frac: 종목당 보유+미체결 매수 / total_frac: 주식 전체 보유+미체결 매수
+        daily_buy_frac: 오늘 매수 체결+미체결 누적. 매도(익절·손절·청산)는 막지 않는다.
+        """
+        lim = self.cfg.get("limits") or {}
+        if not lim or qty <= 0:
+            return qty
+        eq = self.st.get("equity0") or self._equity(self.b.balance())
+        px = price or self.b.price(code)["price"]
+        if eq <= 0 or px <= 0:
+            return 0
+        buys = [o for o in self.st["orders"] if o["side"] == "buy"]
+        open_amt = lambda os_: sum((o["qty"] - o["filled"]) * o["price"] for o in os_ if o["open"])
+        held = {c: p["qty"] * p["entry"] for c, p in self.st["positions"].items()}
+        pk = self.st.get("park") or {}
+        park_amt = pk.get("qty", 0) * pk.get("px", 0)
+        room = []
+        if lim.get("order_frac"):
+            room.append(lim["order_frac"] * eq)
+        if lim.get("position_frac"):
+            mine = held.get(code, 0) + open_amt([o for o in buys if o["code"] == code])
+            if pk.get("qty") and code == (self.cfg.get("park") or {}).get("code", self.index_code):
+                mine += park_amt
+            room.append(lim["position_frac"] * eq - mine)
+        if lim.get("total_frac"):
+            room.append(lim["total_frac"] * eq - sum(held.values()) - park_amt - open_amt(buys))
+        if lim.get("daily_buy_frac"):
+            today = sum(o["filled"] * o["price"] for o in buys) + open_amt(buys)
+            room.append(lim["daily_buy_frac"] * eq - today)
+        cap = int(max(min(room), 0) // px) if room else qty
+        if cap < qty:
+            log.warning("매수 한도로 수량 축소 %s %d → %d주 (기준 자산 %s원, limits %s)", code, qty, cap, f"{eq:,.0f}", lim)
+        return min(qty, cap)
+
     def _place(self, code, strat, side, qty, price, kind, why=""):
+        if side == "buy":
+            qty = self._buy_cap(code, int(qty), price)
+            if qty < 1:
+                return None
         r = self.b.order(code, side, qty, int(price))
         self.st["orders"].append({"odno": r["odno"], "orgno": r["orgno"], "code": code, "strat": strat,
                                   "side": side, "qty": int(qty), "price": int(price), "filled": 0,

@@ -27,10 +27,18 @@ def load_cfg(path: str) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
+    cfg.setdefault("env", "mock")
+    # .env 의 계좌별 키: env: real 이면 KIS_LIVE_*, mock 이면 KIS_PAPER_* (값이 있을 때만 config.yaml 을 덮어씀)
+    pre = "KIS_LIVE_" if cfg["env"] == "real" else "KIS_PAPER_"
+    acc, prod = os.environ.get(pre + "ACCOUNT_NO", "").strip(), os.environ.get(pre + "ACCOUNT_PRODUCT_CODE", "01").strip()
+    for k, v in (("app_key", os.environ.get(pre + "APP_KEY", "").strip()),
+                 ("app_secret", os.environ.get(pre + "APP_SECRET", "").strip()),
+                 ("account", f"{acc}-{prod or '01'}" if acc else "")):
+        if v:
+            cfg[k] = v
     for k, env in (("app_key", "KIS_APP_KEY"), ("app_secret", "KIS_APP_SECRET"), ("account", "KIS_ACCOUNT")):
         if os.environ.get(env):
             cfg[k] = os.environ[env]
-    cfg.setdefault("env", "mock")
     cfg.setdefault("data_dir", "data")
     return cfg
 

@@ -629,3 +629,51 @@ def test_runner_slot_counts_finished_positions_as_half(tmp_path):
     assert e._slots(s) == 1                     # 잔여 2개 = 1슬롯
     pos["000012"]["tp_done"] = True
     assert e._slots(s) == 1                     # 잔여 3개 = 1.5슬롯 → 1
+
+
+def test_buy_limits_are_fractions_of_opening_equity(tmp_path):
+    """limits: 주문 1건·종목당·전체·하루 누적 매수를 개장 자산 대비 비율로 자른다. 매도는 막지 않는다."""
+    b, clk = FakeBroker(), Clock("2026-11-16 09:01:00")
+    b.set("069500", 30000)
+    b.cash = b.equity = 1_000_000
+    e = Engine(b, [Reversal()], {"index_code": "069500",
+                                  "limits": {"order_frac": 0.2, "position_frac": 0.25, "total_frac": 0.5,
+                                             "daily_buy_frac": 0.6}},
+               data_dir=str(tmp_path), now=clk)
+    e.st.update(equity0=1_000_000)
+    b.set("000010", 10000)
+    b.set("000020", 10000)
+    e._place("000010", "reversal", "buy", 50, 10000, "entry")          # 50만 → 1건 20% = 20주
+    assert b.sent[-1] == ("000010", "buy", 20, 10000)
+    e._place("000010", "reversal", "buy", 50, 10000, "entry")          # 종목당 25% − 미체결 20만 = 5주
+    assert b.sent[-1] == ("000010", "buy", 5, 10000)
+    assert e._place("000010", "reversal", "buy", 5, 10000, "entry") is None   # 종목 한도 소진
+    e.st["positions"]["000030"] = {"strat": "reversal", "qty": 20, "entry": 10000.0}
+    e._place("000020", "reversal", "buy", 50, 10000, "entry")          # 전체 50% − 보유 20만 − 미체결 25만 = 5만 → 5주
+    assert b.sent[-1] == ("000020", "buy", 5, 10000)
+    e.st["positions"].clear()
+    for o in e.st["orders"]:
+        o["filled"], o["open"] = o["qty"], False                          # 모두 체결된 것으로
+    e._place("000020", "reversal", "buy", 50, 10000, "entry")          # 하루 60% − 체결 30만 = 30만, 1건 20% → 20주
+    assert b.sent[-1] == ("000020", "buy", 20, 10000)
+    e._place("000040", "reversal", "buy", 50, 10000, "entry")          # 하루 60% − 30만 − 미체결 20만 = 10만 → 10주
+    assert b.sent[-1] == ("000040", "buy", 10, 10000)
+    e._place("000020", "reversal", "sell", 999, 10000, "exit")         # 매도는 그대로
+    assert b.sent[-1] == ("000020", "sell", 999, 10000)
+
+
+def test_load_cfg_takes_keys_for_current_env_from_dotenv_vars(tmp_path, monkeypatch):
+    from kis_trader.cli import load_cfg
+    p = tmp_path / "c.yaml"
+    p.write_text("env: real\napp_key: old\n", encoding="utf-8")
+    for k in ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("KIS_PAPER_APP_KEY", "paper")
+    monkeypatch.setenv("KIS_LIVE_APP_KEY", "live")
+    monkeypatch.setenv("KIS_LIVE_APP_SECRET", "")
+    monkeypatch.setenv("KIS_LIVE_ACCOUNT_NO", "12345678")
+    monkeypatch.setenv("KIS_LIVE_ACCOUNT_PRODUCT_CODE", "01")
+    cfg = load_cfg(str(p))
+    assert cfg["app_key"] == "live" and cfg["account"] == "12345678-01" and "app_secret" not in cfg
+    p.write_text("env: mock\n", encoding="utf-8")
+    assert load_cfg(str(p))["app_key"] == "paper"

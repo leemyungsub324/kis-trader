@@ -19,6 +19,10 @@ class Strategy:
     ladder_ref: str = "close"           # close: 전일 종가 기준 / open: 당일 시가(현재가) 기준
     ladder_ticks: tuple = (-3, -6, -10)
     ladder_weights: tuple = (0.4, 0.3, 0.3)
+    # amount: 단계별 금액(예산×비중)을 각각 주 단위로 내림 → 소액 계좌에선 비싼 종목의 단계가 0주가 됨
+    # shares: 예산으로 살 수 있는 총 주식 수를 먼저 정하고 비중대로 단계에 정수 배분(최대 나머지 방식)
+    # (백테스트 전용. 엔진은 amount 로만 주문한다 — data/backtest_small_2026-12-06.txt 에서 일관된 개선이 없어 미적용)
+    ladder_alloc: str = "amount"
     gap_min: float = -0.05              # 시가 갭이 이 범위를 벗어나면 그날 진입 포기
     gap_max: float = 0.05
     ladder_atr: tuple | None = None     # 지정 시 틱 대신 ATR 배수로 주문가 계산 (예: (-0.3, -0.6, -1.0))
@@ -69,6 +73,19 @@ class Strategy:
         if self.vol_target and atr == atr and atr > 0 and close > 0:
             return self.pos_weight * min(1.5, self.vol_target / (atr / close))
         return self.pos_weight
+
+    def ladder_qty(self, budget: float, prices: list) -> list:
+        """사다리 단계별 주문 수량."""
+        w = list(self.ladder_weights)
+        if self.ladder_alloc != "shares":
+            return [int(budget * wi // px) for wi, px in zip(w, prices)]
+        avg = sum(wi * px for wi, px in zip(w, prices)) / sum(w)
+        n = int(budget // avg)
+        raw = [n * wi / sum(w) for wi in w]
+        q = [int(x) for x in raw]
+        for k in sorted(range(len(w)), key=lambda k: (-(raw[k] - q[k]), k))[: n - sum(q)]:
+            q[k] += 1
+        return q
 
     def ladder_prices(self, ref: float, atr: float) -> list:
         from ..ticks import shift

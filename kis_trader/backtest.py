@@ -218,6 +218,12 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
                 o, h, l, cl, pc = P.O[i, j], P.H[i, j], P.L[i, j], P.C[i, j], P.C[i - 1, j]
                 if code in held_codes or o != o or pc != pc:
                     continue
+                if s.entry == "ladder":         # 엔진처럼: 1주도 못 사는 후보는 주문을 안 내고 슬롯도 안 쓴다
+                    ref0 = pc if s.ladder_ref == "close" else o
+                    if not any(s.ladder_qty(min(budget, cash), s.ladder_prices(ref0, P.ATR[k, j]))):
+                        continue
+                elif budget < pc:
+                    continue
                 slots -= 1                      # 주문을 냈으면 체결 여부와 무관하게 슬롯 사용
                 orders[s.name][0] += 1
                 gap = o / pc - 1
@@ -236,15 +242,21 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
                         amt = qty * px
                 else:
                     ref = pc if s.ladder_ref == "close" else o
-                    for lim, w in zip(s.ladder_prices(ref, P.ATR[k, j]), s.ladder_weights):
+                    lims = s.ladder_prices(ref, P.ATR[k, j])
+                    for lim, w, want in zip(lims, s.ladder_weights, s.ladder_qty(min(budget, cash), lims)):
                         need = lim - tick_size(lim - 1) if c.strict_fill else lim
+                        if want <= 0 and s.ladder_alloc == "shares":
+                            continue
                         if o <= lim:
                             px = o          # 시가가 주문가 아래 → 시가 체결
                         elif l <= need:
                             px = lim
                         else:
                             continue
-                        q = int(min(budget * w, cash - amt * (1 + c.fee)) // (px * (1 + c.fee)))
+                        if s.ladder_alloc == "shares":
+                            q = min(want, int((cash - amt * (1 + c.fee)) // (px * (1 + c.fee))))
+                        else:               # 이전 계산 그대로(체결가 기준 금액 배분)
+                            q = int(min(budget * w, cash - amt * (1 + c.fee)) // (px * (1 + c.fee)))
                         if q > 0:
                             qty += q
                             amt += q * px

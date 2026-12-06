@@ -8,6 +8,14 @@ data_dir: data
 index_code: "069500"      # 시장 국면 판정용 (KODEX 200)
 capital: null             # 이 프로그램이 굴릴 금액(원). null이면 계좌 총평가금액 기준
 daily_loss_limit: 0.05    # 당일 계좌 -5%면 신규 매수 중단 (capital 지정 시에는 동작하지 않음)
+
+# 매수 금액 상한 (계좌 자산 대비 비율, 기준은 그날 개장 때 자산). 매도(익절·손절)는 막지 않음. 끄려면 블록 삭제
+limits:
+  order_frac: 0.20        # 주문 1건 ≤ 자산의 20%
+  position_frac: 0.25     # 종목당 보유+미체결 매수 ≤ 25%
+  total_frac: 0.95        # 주식 전체 보유+미체결 매수 ≤ 95%
+  daily_buy_frac: 1.00    # 하루 매수 누적(체결+미체결) ≤ 100%
+
 poll_seconds: 20          # 장중 감시 주기
 close_scan_start: "14:58" # 종가베팅 스캔 시작 시각 (모의투자는 초당 2건 제한이라 약 8분 소요)
 scan_min_value: 1.0e+9    # 종가 스캔 대상: 20일 평균 거래대금 10억 이상
