@@ -541,3 +541,55 @@ def test_ladder_cancelled_at_close_when_close_bet_runs(tmp_path):
     clk.t = datetime.fromisoformat("2026-11-16 14:58:00")
     e.closing(pd.DataFrame({"code": []}))
     assert {"1", "2", "3"} <= set(b.cancelled)
+
+
+# ------------------------------------------------------------ 잔고 대조
+def _held(e, b, code="000010", qty=50, **kw):
+    e.st.update(date="2026-11-13", regime="BEAR", positions={code: {
+        "strat": "reversal", "qty": qty, "entry": 10000.0, "days": 1, "atr": 300, "date_in": "2026-11-12",
+        "high": 10000, "tp_done": False, "exiting": False, "stop": 8500.0, **kw}})
+    b.set(code, 10500, prev=10400)
+
+
+def test_reconcile_records_outside_sell_and_shrinks_tp(tmp_path):
+    e, b, clk = make(tmp_path)
+    e.S["reversal"].tp_levels = ((0.08, 0.3), (0.12, 0.3))
+    _held(e, b, tp_sold=[15], base=50)                                 # 50주 중 15주는 익절1 로 이미 팜(→ 실제 35주)
+    e.st["positions"]["000010"]["qty"] = 35
+    b.balance = lambda: {"cash": 1e7, "equity": 1e7, "holdings": {"000010": {"qty": 15, "avg": 10000}}}
+    e.open()
+    p = e.st["positions"]["000010"]
+    assert p["qty"] == 15 and abs(p["base"] - 50 * 15 / 35) < 1e-9
+    rows = (tmp_path / "trades.csv").read_text().strip().splitlines()
+    assert rows[-1].endswith("sell,20,10400,외부매도(추정가)")
+    # 줄어든 base(약 21.4) 기준 단계 수량 6주씩: 1단계는 이미 15주 → 끝, 2단계 6주만 건다
+    assert [x for x in b.sent if x[1] == "sell"] == [("000010", "sell", 6, 11200)]
+
+
+def test_reconcile_removes_position_sold_outside(tmp_path):
+    e, b, clk = make(tmp_path)
+    _held(e, b)
+    b.balance = lambda: {"cash": 1e7, "equity": 1e7, "holdings": {"005930": {"qty": 4, "avg": 1}}}
+    e.open()
+    assert "000010" not in e.st["positions"] and not [x for x in b.sent if x[1] == "sell"]
+
+
+def test_reconcile_skips_when_holdings_empty_or_larger(tmp_path):
+    e, b, clk = make(tmp_path)
+    _held(e, b)
+    e.open()                                                           # FakeBroker 잔고는 비어 있음 → 손대지 않음
+    assert e.st["positions"]["000010"]["qty"] == 50
+    e2, b2, _ = make(tmp_path / "b")
+    _held(e2, b2)
+    b2.balance = lambda: {"cash": 1e7, "equity": 1e7, "holdings": {"000010": {"qty": 70, "avg": 1}}}
+    e2.open()
+    assert e2.st["positions"]["000010"]["qty"] == 50
+
+
+def test_old_state_base_counts_already_sold_tp(tmp_path):
+    """base 가 없는 이전 상태에서 1단계를 이미 판 포지션은 진입 수량(지금+판 수량) 기준으로 2단계를 건다."""
+    e, b, clk = make(tmp_path)
+    e.S["reversal"].tp_levels = ((0.08, 0.3), (0.12, 0.3))
+    _held(e, b, qty=168, tp_sold=[72])
+    e.open()
+    assert [x for x in b.sent if x[1] == "sell"] == [("000010", "sell", 72, 11200)]

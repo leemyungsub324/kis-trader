@@ -256,6 +256,7 @@ class Engine:
             log.info("개장 확인 (지연 개장)")
         bal = self.b.balance()
         self.st["equity0"] = self._equity(bal)
+        self._reconcile(bal)
         self._exit_overnight()                          # 장전 단계를 놓쳤을 때 대비
         if self._park(bal):
             bal = self.b.balance()                      # 지수 ETF를 팔았으면 현금이 늘었으니 다시 조회
@@ -268,6 +269,43 @@ class Engine:
             self.st["halt_entries"] = True
         if not self.st["halt_entries"]:
             self._enter_plans(bal)
+        self.save()
+
+    def _reconcile(self, bal):
+        """개장 때 증권사 잔고와 엔진 보유 수량을 대조한다. 증권사 쪽이 적으면(MTS 직접 매도 등) 그 차이를
+        외부 매도로 기록하고 엔진 수량을 맞춘다. 기록 가격은 전일 종가(추정). 증권사 쪽이 많으면 엔진 밖 보유로 보고
+        건드리지 않는다. 잔고 조회가 비어 오면(조회 오류일 수 있음) 아무것도 바꾸지 않는다."""
+        hold = bal.get("holdings") or {}
+        if not hold:
+            if self.st["positions"]:
+                log.warning("잔고 대조 생략: 증권사 보유 종목이 비어 있음(조회 오류 가능)")
+            return
+        for code, p in list(self.st["positions"].items()):
+            if p.get("exiting"):
+                continue
+            real = int(hold.get(code, {}).get("qty", 0))
+            if real >= p["qty"]:
+                if real > p["qty"]:
+                    log.info("잔고 대조 %s: 증권사 %d주 > 엔진 %d주 → 차이는 엔진 밖 보유로 보고 그대로 둠", code, real, p["qty"])
+                continue
+            gone = p["qty"] - real
+            try:
+                px = self.b.price(code)["prev"] or p["entry"]
+            except Exception:
+                px = p["entry"]
+            log.warning("잔고 불일치 %s: 엔진 %d주, 증권사 %d주 → %d주를 외부 매도로 기록(가격은 전일 종가 %.0f, 추정)",
+                        code, p["qty"], real, gone, px)
+            self.notify.send(f"[잔고 불일치] {code} 엔진 {p['qty']}주 / 증권사 {real}주 → {gone}주 외부 매도로 보고 맞춤 "
+                             f"(손익 기록은 전일 종가 {px:,.0f}원 기준 추정)")
+            self._trade(p["strat"], code, "sell", gone, px, "외부매도(추정가)")
+            if not p.get("base"):
+                p["base"] = p["qty"] + sum(p.get("tp_sold") or [])
+            p["base"] = p["base"] * real / p["qty"]     # 익절 단계 수량도 남은 비율만큼 줄인다
+            p["qty"] = real
+            if real <= 0:
+                del self.st["positions"][code]
+            elif not any(self._tp_left(p, self.S[p["strat"]])):
+                p["tp_done"] = True
         self.save()
 
     def _park(self, bal) -> bool:
@@ -367,6 +405,8 @@ class Engine:
             return
         if self.now().strftime("%H:%M") >= "15:30":
             return                                  # 장 마감 뒤 체결분(종가 단일가)은 다음 개장 때 건다
+        if not p.get("base"):                       # 이전 형식 상태: 진입 수량 = 지금 수량 + 익절로 판 수량
+            p["base"] = p["qty"] + sum(p.get("tp_sold") or [])
         if p.get("tp_order"):                       # 이전 형식(단일 익절 주문) 상태 → 단계 0 으로 본다
             p.setdefault("tp_orders", {})["0"] = p.pop("tp_order")
         tpo = p.setdefault("tp_orders", {})
