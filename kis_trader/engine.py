@@ -162,10 +162,12 @@ class Engine:
         return max(cash, 0.0)
 
     def _slots(self, s) -> int:
-        n = sum(1 for p in self.st["positions"].values() if p["strat"] == s.name)
+        """남은 신규 진입 자리. 익절 단계를 다 마친 잔여 물량(tp_done)은 runner_slot 만큼만 센다(백테스트와 같은 계산)."""
+        n = sum(s.runner_slot if p.get("tp_done") else 1.0
+                for p in self.st["positions"].values() if p["strat"] == s.name)
         n += len({o["code"] for o in self.st["orders"] if o["strat"] == s.name and o["kind"] == "entry"
                   and o["open"] and o["code"] not in self.st["positions"]})
-        return s.max_positions - n
+        return int(s.max_positions - n + 1e-9)
 
     def _place(self, code, strat, side, qty, price, kind, why=""):
         r = self.b.order(code, side, qty, int(price))

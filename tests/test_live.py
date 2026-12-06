@@ -614,3 +614,18 @@ def test_legacy_position_gets_exit_rules_without_using_reversal_slots(tmp_path):
     b.set("005930", 181000, prev=190000)                                                    # -15% 아래
     e.tick()
     assert b.sent[-1] == ("005930", "sell", 4, 0)
+
+
+def test_runner_slot_counts_finished_positions_as_half(tmp_path):
+    """익절을 다 마친 잔여 물량(tp_done)은 runner_slot 만큼만 슬롯을 차지한다."""
+    e, b, clk = make(tmp_path)
+    s = e.S["reversal"]
+    s.max_positions = 4
+    pos = {f"00001{k}": {"strat": "reversal", "qty": 10, "entry": 10000.0, "tp_done": k < 2} for k in range(4)}
+    e.st["positions"] = pos
+    s.runner_slot = 1.0
+    assert e._slots(s) == 0
+    s.runner_slot = 0.5
+    assert e._slots(s) == 1                     # 잔여 2개 = 1슬롯
+    pos["000012"]["tp_done"] = True
+    assert e._slots(s) == 1                     # 잔여 3개 = 1.5슬롯 → 1
