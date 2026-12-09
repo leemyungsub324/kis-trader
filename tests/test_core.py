@@ -104,3 +104,15 @@ def test_master_parse_and_filter():
     df = parse_mst(text)
     assert len(df) == 5 and df.loc[0, "name"] == "삼성전자" and df.loc[0, "base_price"] == 50000
     assert list(filter_universe(df)["code"]) == ["005930"]
+
+
+def test_ladder_qty_min1_cap():
+    """금액배분에서 전 단계 0주면 1단계 주문가 ≤ min(min1_cap, 예산)일 때 1단계 1주."""
+    s = Reversal()
+    assert s.ladder_qty(200_000, [149_700, 149_400, 149_000]) == [0, 0, 0]          # 꺼져 있으면 건너뜀
+    s = Reversal(min1_cap=200_000)
+    assert s.ladder_qty(200_000, [149_700, 149_400, 149_000]) == [1, 0, 0]
+    assert s.ladder_qty(200_000, [60_000, 59_000, 58_000]) == [1, 1, 1]             # 원래 사지면 그대로
+    assert s.ladder_qty(200_000, [95_000, 94_000, 93_000]) == [1, 0, 0]
+    assert s.ladder_qty(200_000, [210_000, 209_000, 208_000]) == [0, 0, 0]          # 상한 초과
+    assert s.ladder_qty(180_000, [190_000, 189_000, 188_000]) == [0, 0, 0]          # 예산 초과

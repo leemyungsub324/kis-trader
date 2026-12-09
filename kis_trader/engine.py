@@ -426,9 +426,8 @@ class Engine:
             ref = prev if s.ladder_ref == "close" else q["price"]
             log.info("사다리 %s: 전일종가 %d 시가 %d 현재가 %d, 주문 전까지 당일 저가 %d", code, prev, q["open"],
                      q["price"], q.get("low", 0))
-            for lim, w in zip(s.ladder_prices(ref, plan["atr"]), s.ladder_weights):
-                px = max(lim, int(q["lower"]))
-                qty = int(budget * w // px)
+            lims = [max(lim, int(q["lower"])) for lim in s.ladder_prices(ref, plan["atr"])]
+            for px, qty in zip(lims, s.ladder_qty(budget, lims)):
                 if qty >= 1:
                     self._place(code, s.name, "buy", qty, px, "entry")
             self._meta(code, plan)

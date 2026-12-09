@@ -53,6 +53,7 @@ strategies:
     mkt_dd20: -0.07       # 지수 20일 고점 대비 -7% 이하일 때만
     ladder_ticks: [-3, -6, -10]     # 전일 종가 대비 틱
     ladder_weights: [0.4, 0.3, 0.3]
+    # min1_cap: 200000    # 소액 계좌: 사다리가 전부 0주여도 1단계 주문가 ≤ min(20만원, 예산)이면 1주는 산다
     tp_pct: 0.12          # +12% 익절
     stop_pct: 0.15        # -15% 손절
     # 분할 익절·손절 (지정하면 위 tp_pct·stop_pct 대신 사용). 비교: scripts/compare_exits.py

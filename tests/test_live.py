@@ -732,3 +732,19 @@ def test_stale_sellall_request_is_dropped(tmp_path):
     os.utime(f, (_t.time() - 700, _t.time() - 700))
     e._safety("10:00")
     assert not f.exists() and not any(x[1] == "sell" for x in b.sent)
+
+
+def test_small_account_buys_one_share_with_min1_cap(tmp_path):
+    """100만원 계좌·슬롯 20만원: 15만원 종목은 단계별 금액(8만/6만/6만)으로 0주지만 min1_cap 이면 1단계 1주."""
+    for cap, want in ((0, []), (200_000, [("000010", "buy", 1, 149700)])):
+        b, clk = FakeBroker(), Clock("2026-11-16 09:01:00")
+        b.set("069500", 30000)
+        b.cash = b.equity = 1_000_000
+        e = Engine(b, [Reversal(pos_weight=0.2, min1_cap=cap)],
+                   {"index_code": "069500", "limits": {"order_frac": 0.2, "position_frac": 0.25}},
+                   data_dir=str(tmp_path / str(cap)), now=clk)
+        e.st.update(plans=[{"strat": "reversal", "code": "000010", "score": 1, "close": 150000, "atr": 5000,
+                            "range": 6000}], regime="BEAR", equity0=1_000_000)
+        b.set("000010", 150000, prev=150000, open_=150000)
+        e.open()
+        assert [x for x in b.sent if x[1] == "buy"] == want

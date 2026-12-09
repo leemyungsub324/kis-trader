@@ -257,6 +257,8 @@ def run(panel: Panel, strategies: list, cash: float = 5_000_000, costs: Costs = 
                             q = min(want, int((cash - amt * (1 + c.fee)) // (px * (1 + c.fee))))
                         else:               # 이전 계산 그대로(체결가 기준 금액 배분)
                             q = int(min(budget * w, cash - amt * (1 + c.fee)) // (px * (1 + c.fee)))
+                            if q <= 0 < want and s.min1_cap:     # 1주 보장(min1_cap) 단계
+                                q = min(want, int((cash - amt * (1 + c.fee)) // (px * (1 + c.fee))))
                         if q > 0:
                             qty += q
                             amt += q * px

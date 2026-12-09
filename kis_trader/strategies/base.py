@@ -21,8 +21,11 @@ class Strategy:
     ladder_weights: tuple = (0.4, 0.3, 0.3)
     # amount: 단계별 금액(예산×비중)을 각각 주 단위로 내림 → 소액 계좌에선 비싼 종목의 단계가 0주가 됨
     # shares: 예산으로 살 수 있는 총 주식 수를 먼저 정하고 비중대로 단계에 정수 배분(최대 나머지 방식)
-    # (백테스트 전용. 엔진은 amount 로만 주문한다 — data/backtest_small_2026-12-06.txt 에서 일관된 개선이 없어 미적용)
+    # (엔진·백테스트 공통. 기본 amount — data/backtest_small_2026-12-06.txt 에서 shares 의 일관된 개선이 없어 미적용)
     ladder_alloc: str = "amount"
+    # amount 배분에서 전 단계가 0주일 때, 1단계 주문가 ≤ min(min1_cap, 예산)이면 1단계 1주는 산다(0=끔).
+    # data/backtest_small_min1_2026-12-10.txt: 100만원 계좌에서 장기 성과 같음, 2024~ 개선(경로 민감)
+    min1_cap: float = 0.0
     gap_min: float = -0.05              # 시가 갭이 이 범위를 벗어나면 그날 진입 포기
     gap_max: float = 0.05
     ladder_atr: tuple | None = None     # 지정 시 틱 대신 ATR 배수로 주문가 계산 (예: (-0.3, -0.6, -1.0))
@@ -78,7 +81,10 @@ class Strategy:
         """사다리 단계별 주문 수량."""
         w = list(self.ladder_weights)
         if self.ladder_alloc != "shares":
-            return [int(budget * wi // px) for wi, px in zip(w, prices)]
+            q = [int(budget * wi // px) for wi, px in zip(w, prices)]
+            if not any(q) and self.min1_cap and 0 < prices[0] <= min(self.min1_cap, budget):
+                q[0] = 1
+            return q
         avg = sum(wi * px for wi, px in zip(w, prices)) / sum(w)
         n = int(budget // avg)
         raw = [n * wi / sum(w) for wi in w]
