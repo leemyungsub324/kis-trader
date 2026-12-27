@@ -888,6 +888,7 @@ class Engine:
             wd = self.now().weekday() < 5
             try:
                 if not wd or t < "08:45" or t >= "18:00":
+                    self._snapshot()
                     time.sleep(60)
                     continue
                 self._safety(t)
@@ -921,7 +922,42 @@ class Engine:
                     log.error("연속 오류 10회 → 종료. 미체결 주문과 잔고를 직접 확인하세요.")
                     self.notify.send("[중단] 연속 오류 10회 → 프로그램 종료. 미체결 주문과 잔고를 직접 확인하세요.")
                     raise
+            self._snapshot()
             time.sleep(poll)
+
+    def _snapshot(self):
+        """대시보드용 잔고 스냅샷(data/public/snapshot.json). 계좌번호·키는 넣지 않는다.
+        대시보드는 이 파일만 읽으므로 KIS 키가 필요 없다. 장중 1분, 그 외 10분 간격.
+        조회·저장에 실패해도 매매 루프에는 영향을 주지 않고 5분 뒤 다시 시도한다."""
+        try:
+            now = self.now()
+            t = now.strftime("%H:%M")
+            every = 60 if now.weekday() < 5 and "08:45" <= t < "18:00" else 600
+            if time.monotonic() < getattr(self, "_snap_next", 0):
+                return
+            self._snap_next = time.monotonic() + 300      # 실패 시 재시도 간격
+            bal = self.b.balance()
+            holdings = [{"code": c, "name": h.get("name") or c, "qty": h["qty"], "avg": h["avg"],
+                         "price": h.get("price", 0), "pnl_rt": h.get("pnl_rt", 0),
+                         "strat": self.st["positions"].get(c, {}).get("strat")
+                                  or ("park" if c == self.index_code else "")}
+                        for c, h in bal["holdings"].items()]
+            trades = []
+            if os.path.exists(self.trades_path):
+                with open(self.trades_path, newline="") as f:
+                    trades = list(csv.DictReader(f))[-30:]
+            data = {"updated_at": time.time(), "cash": bal["cash"], "equity": bal["equity"],
+                    "holdings": holdings, "trades": trades, "regime": self.st.get("regime", ""),
+                    "halt_entries": bool(self.st.get("halt_entries")), "holiday": bool(self.st.get("holiday"))}
+            out = os.path.join(self.data_dir, "public")
+            os.makedirs(out, exist_ok=True)
+            path = os.path.join(out, "snapshot.json")
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(path + ".tmp", path)
+            self._snap_next = time.monotonic() + every
+        except Exception as e:
+            log.warning("대시보드 스냅샷 실패: %s", e)
 
     def balance_text(self) -> str:
         """텔레그램 /balance 응답: 예수금·평가금액·종목별 평가손익."""
