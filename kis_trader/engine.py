@@ -888,6 +888,7 @@ class Engine:
             wd = self.now().weekday() < 5
             try:
                 if not wd or t < "08:45" or t >= "18:00":
+                    self._snapshot()
                     time.sleep(60)
                     continue
                 self._safety(t)

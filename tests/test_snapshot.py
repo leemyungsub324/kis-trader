@@ -1,4 +1,7 @@
 import json
+from datetime import datetime
+
+import pytest
 
 from kis_trader.engine import Engine
 
@@ -31,3 +34,18 @@ def test_snapshot_failure_is_swallowed(tmp_path):
     e = Engine(b, [], {}, data_dir=str(tmp_path))
     e._snapshot()
     assert not (tmp_path / "public" / "snapshot.json").exists()
+
+
+class Stop(BaseException):
+    pass
+
+
+def test_run_loop_snapshots_on_weekend(tmp_path, monkeypatch):
+    def stop(_):
+        raise Stop
+
+    monkeypatch.setattr("time.sleep", stop)
+    e = Engine(Broker(), [], {}, data_dir=str(tmp_path), now=lambda: datetime(2026, 12, 27, 20, 0))
+    with pytest.raises(Stop):
+        e.run(lambda: None)
+    assert (tmp_path / "public" / "snapshot.json").exists()
